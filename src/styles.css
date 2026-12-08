@@ -53,6 +53,9 @@ button:disabled {
 .app-shell {
   display: grid;
   grid-template-columns: 56px 1fr;
+  /* Pin the single row to the viewport; tall children (long meeting lists)
+     must scroll internally instead of growing the row past 100vh. */
+  grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
   background: var(--canvas);
@@ -101,6 +104,8 @@ button:disabled {
 .meeting-list {
   display: flex;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   flex-direction: column;
   padding: 14px 12px;
   border-right: 1px solid var(--line);
@@ -1154,10 +1159,17 @@ button:disabled {
 }
 
 .meeting-assistant-dock {
+  display: flex;
+  flex-direction: column;
   width: clamp(360px, 36vw, 440px);
   flex: 0 0 auto;
   min-height: 0;
   overflow: hidden;
+}
+
+.meeting-assistant-dock > .meeting-assistant {
+  flex: 1 1 0;
+  height: auto;
 }
 
 .with-assistant .transcript-surface {

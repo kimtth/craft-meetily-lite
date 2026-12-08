@@ -390,7 +390,7 @@ impl Runtime {
         if self.selected_account.is_some() { self.identity().await?; }
         let prompt = serde_json::to_string(&input).map_err(|_| "Could not encode assistant request")?;
         if prompt.len() + instructions.len() > MAX_INPUT_BYTES {
-            return Err("Assistant context exceeds the 96000-byte budget; nothing was silently truncated".into());
+            return Err(format!("Assistant context exceeds the {MAX_INPUT_BYTES}-byte budget; nothing was silently truncated"));
         }
         let client = self.client.as_ref().expect("runtime open");
         let home = self.directory.as_ref().expect("runtime directory").path();

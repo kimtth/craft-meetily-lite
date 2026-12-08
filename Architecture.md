@@ -83,6 +83,10 @@ session.
 	recap, actions and completion state. Audio and transcripts remain intact; clearing
 	is rejected while the assistant lock is held. Deleting a meeting also removes its
 	assistant data.
+* **Export chat:** saves the loaded conversation snapshot as UTF-8 Markdown through
+	the native Save dialog, without authentication or inference. Saved citation markers
+	become timestamps; unverified or missing references remain explicitly unavailable.
+	Drafts and pending answers are excluded, and export does not modify assistant storage.
 
 ### Re-transcription and speakers
 
@@ -104,27 +108,27 @@ capture, local persistence, and recording lifecycle commands.
 
 ```mermaid
 flowchart TD
-	UI[React side-panel UI]
-	Tauri[Tauri command bridge]
-	Rust[Rust backend core]
-	Audio[cpal microphone capture]
-	Foundry[Foundry Local STT]
-	Azure[Azure Speech optional cloud transcription]
-	Teams[Teams mute state]
-	Screen[FFmpeg screen recording]
-	Store[Local app data store]
-	Exports[Transcript, audio, and video exports]
+  UI["React side-panel UI"]
+  Tauri["Tauri command bridge"]
+  Rust["Rust backend core"]
+  Audio["cpal microphone capture"]
+  Foundry["Foundry Local STT"]
+  Azure["Azure Speech optional cloud transcription"]
+  Teams["Teams mute state"]
+  Screen["FFmpeg screen recording"]
+  Store["Local app data store"]
+  Exports["Transcript, audio, and video exports"]
 
-	UI --> Tauri
-	Tauri --> Rust
-	Rust --> Audio
-	Rust --> Foundry
-	Rust --> Azure
-	Teams --> Audio
-	Rust --> Screen
-	Rust --> Store
-	Rust --> Exports
-	Rust -- transcript-segment events --> UI
+  UI --> Tauri
+  Tauri --> Rust
+  Rust --> Audio
+  Rust --> Foundry
+  Rust --> Azure
+  Teams --> Audio
+  Rust --> Screen
+  Rust --> Store
+  Rust --> Exports
+  Rust -->|transcript-segment events| UI
 ```
 
 Foundry Local is the only local model runtime. WebRTC VAD provides
@@ -208,6 +212,7 @@ The root Tauri backend provides these commands to the frontend:
 * `update_meeting_language`
 * `delete_meeting`
 * `export_transcript`
+* `export_assistant_chat`
 * `export_audio`
 * `open_meeting_folder`
 * `play_recording`
@@ -217,13 +222,18 @@ The root Tauri backend provides these commands to the frontend:
 
 ## Azure Speech Fast Transcription
 
-Fast Transcription accepts one WAV, MP3, or MP4 file. Before upload, the native
-backend validates the file type, a 250 MB maximum file size, and a two-hour
-maximum duration. It accepts only an HTTPS Azure Cognitive Services custom
+Fast Transcription accepts large WAV, MP3, or MP4 files, subject to available
+local disk space. Meetly uses conservative per-request thresholds of 250 MB
+and two hours, so larger or longer audio is
+re-encoded locally through FFmpeg into mono 16 kHz MP3 parts of under two hours
+each. Parts are streamed to Azure Speech (up to three in parallel) and their
+phrases are merged using each part's start offset. Diarization is per request,
+so speaker IDs from multi-part files are namespaced by part (for example
+`2.1`). The backend accepts only an HTTPS Azure Cognitive Services custom
 domain endpoint and disables redirects before sending the bearer token.
 
 MP4 input is converted locally to a temporary MP3 through the configured FFmpeg
-runtime. The temporary file is removed after the request completes. Meetly sends
+runtime. Temporary files are removed after the request completes. Meetly sends
 audio directly to Azure Speech and does not use Azure Blob Storage, storage
 account keys, or SAS URLs. Azure CLI obtains the Microsoft Entra access token;
 the signed-in identity needs the `Cognitive Services User` role on the Speech
@@ -266,25 +276,25 @@ the MP3 path and deletes the WAV only after the updated store is written.
 
 ```mermaid
 flowchart TD
-	UI[React side-panel UI]
-	Engine[Foundry Local or Azure Speech]
-	Record[Start audio or screen recording]
-	Audio[Microphone and system audio stream]
-	STT[Transcription chunks]
-	Screen[FFmpeg screen capture]
-	Events[Tauri transcript events]
-	Stop[Stop and finalize recording]
-	Files[MP3, MP4, and transcript exports]
+  UI["React side-panel UI"]
+  Engine["Foundry Local or Azure Speech"]
+  Record["Start audio or screen recording"]
+  Audio["Microphone and system audio stream"]
+  STT["Transcription chunks"]
+  Screen["FFmpeg screen capture"]
+  Events["Tauri transcript events"]
+  Stop["Stop and finalize recording"]
+  Files["MP3, MP4, and transcript exports"]
 
-	UI --> Engine
-	UI --> Record
-	Record --> Audio
-	Audio --> STT
-	Record --> Screen
-	STT --> Events
-	Events --> UI
-	UI --> Stop
-	Stop --> Files
+  UI --> Engine
+  UI --> Record
+  Record --> Audio
+  Audio --> STT
+  Record --> Screen
+  STT --> Events
+  Events --> UI
+  UI --> Stop
+  Stop --> Files
 ```
 
 ## Scope Exclusions

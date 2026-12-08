@@ -21,6 +21,9 @@ vm.runInNewContext(outputText, {
   require: name => {
     if (name === './assistant.css') return {};
     if (name === './Citations') return { CitationText: () => null, CitationSources: () => null };
+    if (name === './export') return {
+      assistantChatMarkdown: () => { throw new Error('Export must be user-initiated'); },
+    };
     if (name === '@tauri-apps/api/core') return {
       isTauri: () => false, invoke: () => { throw new Error('Native/network calls forbidden in layout tests'); },
     };

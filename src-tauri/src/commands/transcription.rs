@@ -101,6 +101,81 @@ fn fast_transcription_duration(
     Ok(fast_transcription_milliseconds(result, "durationMilliseconds", "response")? / 1_000.0)
 }
 
+fn needs_fast_transcription_split(size_bytes: u64, duration: Duration) -> bool {
+    size_bytes > FAST_TRANSCRIPTION_MAX_BYTES
+        || duration.is_zero()
+        || duration > FAST_TRANSCRIPTION_MAX_DURATION
+}
+
+// Shifts each part's phrases by its start offset. Diarization is per request,
+// so speaker IDs are namespaced by part ("2.1") to avoid merging strangers.
+fn merge_fast_transcription_parts<'a>(
+    parts: impl ExactSizeIterator<Item = (f64, &'a serde_json::Value)>,
+    source_duration: Duration,
+) -> Result<(Vec<FastTranscriptionPhrase>, f64), String> {
+    let multiple = parts.len() > 1;
+    let mut transcript = Vec::new();
+    let mut duration = 0.0_f64;
+    for (index, (start, result)) in parts.enumerate() {
+        let fallback = if multiple { Duration::ZERO } else { source_duration };
+        duration = duration.max(start + fast_transcription_duration(result, fallback)?);
+        for mut phrase in parse_fast_transcription_phrases(result)? {
+            phrase.offset_seconds += start;
+            if multiple {
+                phrase.speaker_id = phrase.speaker_id.map(|id| format!("{}.{id}", index + 1));
+            }
+            transcript.push(phrase);
+        }
+    }
+    Ok((transcript, duration.max(source_duration.as_secs_f64())))
+}
+
+async fn transcribe_fast_part(
+    client: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    token: &str,
+    definition: &str,
+    path: &Path,
+    mime_type: &str,
+) -> Result<serde_json::Value, String> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| format!("Could not open the selected audio file: {error}"))?;
+    let length = file.metadata().await.map_err(|error| error.to_string())?.len();
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("audio")
+        .to_string();
+    // Streamed from disk; large parts are never fully buffered in memory.
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "audio",
+            reqwest::multipart::Part::stream_with_length(reqwest::Body::from(file), length)
+                .file_name(file_name)
+                .mime_str(mime_type)
+                .map_err(|error| error.to_string())?,
+        )
+        .text("definition", definition.to_string());
+    let response = client
+        .post(endpoint.clone())
+        .bearer_auth(token)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|error| format!("Azure Speech Fast Transcription request failed: {error}"))?;
+    let status = response.status();
+    let body = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "Azure Speech Fast Transcription failed ({status}): {body}"
+        ));
+    }
+    serde_json::from_str(&body).map_err(|error| {
+        format!("Azure Speech returned an invalid transcription response: {error}")
+    })
+}
+
 #[tauri::command]
 pub(crate) fn select_fast_transcription_audio(
     app: AppHandle,
@@ -154,56 +229,88 @@ pub(crate) async fn transcribe_fast_audio(
             "phase": "validating", "detail": "Validating the selected media file."
         }),
     );
-    let (mut extension, _, mut source_duration) = fast_transcription_file_details(&source)?;
+    let (mut extension, mut size_bytes, mut source_duration) =
+        fast_transcription_file_details(&source)?;
+    let staging_folder = std::env::temp_dir()
+        .join("MeetlyLite")
+        .join("fast-transcription");
+    fs::create_dir_all(&staging_folder).map_err(|error| error.to_string())?;
     let mut temporary_source = None;
     if extension == "mp4" {
         let _ = app.emit("fast-transcription-progress", serde_json::json!({
             "phase": "validating", "detail": "Extracting MP3 locally from the MP4 before Azure Speech upload."
         }));
-        let staging_folder = std::env::temp_dir()
-            .join("MeetlyLite")
-            .join("fast-transcription");
-        fs::create_dir_all(&staging_folder).map_err(|error| error.to_string())?;
         let extracted = staging_folder.join(format!("fast-source-{}.mp3", Uuid::new_v4()));
         let extracted_guard = TemporaryMediaFile::new(extracted.clone());
-        video::encode_mp3(&app, &source, &extracted).map_err(|error| error.to_string())?;
+        let (task_app, task_source, task_extracted) = (app.clone(), source.clone(), extracted.clone());
+        tokio::task::spawn_blocking(move || video::encode_mp3(&task_app, &task_source, &task_extracted))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
         source = extracted;
         temporary_source = Some(extracted_guard);
-        (extension, _, source_duration) = fast_transcription_file_details(&source)?;
+        (extension, size_bytes, source_duration) = fast_transcription_file_details(&source)?;
+    }
+    if source_duration.is_zero() {
+        let (task_app, task_source) = (app.clone(), source.clone());
+        source_duration = tokio::task::spawn_blocking(move || video::probe_duration(&task_app, &task_source))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?
+            .unwrap_or(Duration::ZERO);
     }
 
     let token = azure_auth::get_azure_cli_access_token(tenant_id, subscription_id).await?;
-    let audio = fs::read(&source)
-        .map_err(|error| format!("Could not open the selected audio file: {error}"))?;
-    let file_name = source
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("audio")
-        .to_string();
-    let mime_type = if extension == "mp3" {
-        "audio/mpeg"
+    // Unknown durations are split too: a small compressed file can still
+    // exceed the service's duration limit.
+    let mut parts_folder = None;
+    let parts: Vec<(PathBuf, f64, &str)> = if needs_fast_transcription_split(size_bytes, source_duration) {
+        let _ = app.emit("fast-transcription-progress", serde_json::json!({
+            "phase": "validating",
+            "detail": "Preparing speech-quality audio parts locally before Azure Speech upload."
+        }));
+        let folder = tempfile::Builder::new()
+            .prefix("fast-parts-")
+            .tempdir_in(&staging_folder)
+            .map_err(|error| error.to_string())?;
+        let (task_app, task_source, task_folder) = (app.clone(), source.clone(), folder.path().to_path_buf());
+        let parts = tokio::task::spawn_blocking(move || {
+            video::split_speech_audio(&task_app, &task_source, &task_folder, FAST_TRANSCRIPTION_PART_SECONDS)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        for part in &parts {
+            let size = fs::metadata(&part.path).map_err(|error| error.to_string())?.len();
+            if size > FAST_TRANSCRIPTION_MAX_BYTES {
+                return Err("A compressed audio part still exceeds the Azure Speech request size limit.".to_string());
+            }
+        }
+        parts_folder = Some(folder);
+        parts.into_iter().map(|part| (part.path, part.start_seconds, "audio/mpeg")).collect()
     } else {
-        "audio/wav"
+        let mime_type = if extension == "mp3" { "audio/mpeg" } else { "audio/wav" };
+        vec![(source.clone(), 0.0, mime_type)]
     };
-    let form = reqwest::multipart::Form::new()
-        .part(
-            "audio",
-            reqwest::multipart::Part::bytes(audio)
-                .file_name(file_name)
-                .mime_str(mime_type)
-                .map_err(|error| error.to_string())?,
-        )
-        .text("definition", definition.to_string());
+    let part_count = parts.len();
     let _ = app.emit(
         "fast-transcription-progress",
         serde_json::json!({
-            "phase": "uploading", "detail": "Uploading audio directly to Azure Speech."
+            "phase": "uploading", "detail": if part_count > 1 {
+                format!("Uploading {part_count} audio parts directly to Azure Speech.")
+            } else {
+                "Uploading audio directly to Azure Speech.".to_string()
+            }
         }),
     );
     let _ = app.emit(
         "fast-transcription-progress",
         serde_json::json!({
-            "phase": "transcribing", "detail": "Azure Speech is transcribing the audio."
+            "phase": "transcribing", "detail": if part_count > 1 {
+                format!("Azure Speech is transcribing {part_count} parts in parallel.")
+            } else {
+                "Azure Speech is transcribing the audio.".to_string()
+            }
         }),
     );
     let client = reqwest::Client::builder()
@@ -212,24 +319,24 @@ pub(crate) async fn transcribe_fast_audio(
         .timeout(Duration::from_secs(2 * 60 * 60))
         .build()
         .map_err(|error| format!("Could not configure Azure Speech networking: {error}"))?;
-    let response = client
-        .post(endpoint)
-        .bearer_auth(token.token)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|error| format!("Azure Speech Fast Transcription request failed: {error}"))?;
-    let status = response.status();
-    let body = response.text().await.map_err(|error| error.to_string())?;
-    if !status.is_success() {
-        return Err(format!(
-            "Azure Speech Fast Transcription failed ({status}): {body}"
-        ));
+    let definition = definition.to_string();
+    let upload_slots = tokio::sync::Semaphore::new(FAST_TRANSCRIPTION_PARALLEL_PARTS);
+    let mut pending = Vec::with_capacity(parts.len());
+    for (path, _, mime) in &parts {
+        let (client, endpoint, token, definition, slots) =
+            (&client, &endpoint, token.token.as_str(), definition.as_str(), &upload_slots);
+        pending.push(async move {
+            let _slot = slots.acquire().await.map_err(|error| error.to_string())?;
+            transcribe_fast_part(client, endpoint, token, definition, path, mime).await
+        });
     }
-    let result: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
-        format!("Azure Speech returned an invalid transcription response: {error}")
-    })?;
-    let transcript = parse_fast_transcription_phrases(&result)?
+    let results = futures_util::future::try_join_all(pending).await?;
+    drop(parts_folder);
+    let (transcript, duration_seconds) = merge_fast_transcription_parts(
+        parts.iter().map(|(_, start, _)| *start).zip(results.iter()),
+        source_duration,
+    )?;
+    let transcript = transcript
         .into_iter()
         .map(|phrase| TranscriptSegment {
             id: format!("segment-{}", Uuid::new_v4()),
@@ -240,7 +347,6 @@ pub(crate) async fn transcribe_fast_audio(
             speaker_name: None,
         })
         .collect::<Vec<_>>();
-    let duration_seconds = fast_transcription_duration(&result, source_duration)?;
     let _ = app.emit(
         "fast-transcription-progress",
         serde_json::json!({
@@ -298,6 +404,41 @@ mod tests {
             "text": "  Hello  ",
             "locale": "en-US"
         })
+    }
+
+    #[test]
+    fn oversized_or_long_media_is_split_and_parts_merge_with_offsets_and_scoped_speakers() {
+        assert!(!needs_fast_transcription_split(FAST_TRANSCRIPTION_MAX_BYTES, FAST_TRANSCRIPTION_MAX_DURATION));
+        assert!(needs_fast_transcription_split(FAST_TRANSCRIPTION_MAX_BYTES + 1, Duration::ZERO));
+        assert!(needs_fast_transcription_split(1, Duration::ZERO));
+        assert!(needs_fast_transcription_split(1, FAST_TRANSCRIPTION_MAX_DURATION + Duration::from_secs(1)));
+        let mut first = phrase();
+        first["speaker"] = json!(1);
+        let a = json!({ "durationMilliseconds": 6_600_000, "phrases": [first] });
+        let b = json!({ "durationMilliseconds": 60_000, "phrases": [phrase()] });
+        let (merged, duration) = merge_fast_transcription_parts(
+            [(0.0, &a), (6_600.0, &b)].into_iter(), Duration::ZERO).unwrap();
+        assert_eq!(merged[0].offset_seconds, 1.25);
+        assert_eq!(merged[0].speaker_id.as_deref(), Some("1.1"));
+        assert_eq!(merged[1].offset_seconds, 6_601.25);
+        assert_eq!(merged[1].speaker_id, None);
+        assert_eq!(duration, 6_660.0);
+        let (single, _) = merge_fast_transcription_parts([(0.0, &a)].into_iter(), Duration::ZERO).unwrap();
+        assert_eq!(single[0].speaker_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn ffmpeg_duration_and_segment_list_are_parsed() {
+        let banner = "Input #0, wav, from 'a.wav':\n  Duration: 02:30:15.50, bitrate: 1536 kb/s";
+        assert_eq!(video::capture::parse_ffmpeg_duration(banner), Some(Duration::from_secs_f64(9_015.5)));
+        assert_eq!(video::capture::parse_ffmpeg_duration("Duration: N/A, bitrate"), None);
+        let folder = Path::new("C:\\staging");
+        let parts = video::capture::parse_segment_list(
+            "part-0000.mp3,0.000000,6600.024000\npart-0001.mp3,6600.024000,9015.500000\n", folder).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].path, folder.join("part-0001.mp3"));
+        assert_eq!(parts[1].start_seconds, 6_600.024);
+        assert!(video::capture::parse_segment_list("part.mp3,bad,1", folder).is_err());
     }
 
     #[test]

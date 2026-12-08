@@ -4,10 +4,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const MAX_INPUT_BYTES: usize = 96_000;
+pub(super) const MAX_INPUT_BYTES: usize = 128_000;
 pub(super) const MAX_OUTPUT_BYTES: usize = 16_000;
 pub(super) const MAX_HISTORY_BYTES: usize = 20_000;
-const CHUNK_BYTES: usize = 18_000;
+pub(super) const MAX_CHUNK_TEXT_BYTES: usize = 6_000;
+pub(super) const MAX_CHUNK_OUTPUT_BYTES: usize = 7_000;
+// Large enough for about an hour of transcript in one pass. Worst case input:
+// chunk + history + question + instructions + allowedSourceIds < MAX_INPUT_BYTES.
+const CHUNK_BYTES: usize = 80_000;
 const MAX_CHUNKS: usize = 12;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -341,6 +345,27 @@ impl ModelReply {
         }
     }
 
+    /// Models often cite a valid ID inline but forget it in the field's
+    /// sourceIds list. Add such IDs (only exact, known aliases); strict
+    /// allowlist validation still runs afterwards.
+    fn absorb_inline_sources(&mut self, known: &[String]) -> Result<(), String> {
+        let fields: Vec<(String, &String, &mut Vec<String>)> = match self {
+            Self::Chat { text, source_ids } => vec![("chat.text".into(), &*text, source_ids)],
+            Self::Recap { recap, action_items } => {
+                let mut fields = vec![("recap.summary".into(), &recap.summary, &mut recap.source_ids)];
+                for (i, decision) in recap.decisions.iter_mut().enumerate() {
+                    fields.push((format!("recap.decisions[{i}].text"), &decision.text, &mut decision.source_ids));
+                }
+                for (i, action) in action_items.iter_mut().enumerate() {
+                    fields.push((format!("actionItems[{i}].text"), &action.text, &mut action.source_ids));
+                }
+                fields
+            }
+        };
+        for (path, value, ids) in fields { absorb_inline(value, ids, known, &path)?; }
+        Ok(())
+    }
+
     pub(super) fn restore_source_ids(&mut self, map: &BTreeMap<String, String>) -> Result<(), String> {
         let mut restored = self.clone();
         let lists = restored.source_lists_mut();
@@ -355,7 +380,7 @@ impl ModelReply {
         // sourceIds list, NEVER the current transcript or a future alias map.
         for (path, value, ids, limit) in restored.text_fields_mut() {
             *value = restore_inline(value, ids, &path)?;
-            text(value, limit)?;
+            text(value, limit, &path)?;
         }
         // Marker expansion must not bypass the existing response byte budget.
         if serde_json::to_vec(&restored).map_err(|_| "Could not encode citations")?.len() > MAX_OUTPUT_BYTES {
@@ -422,6 +447,15 @@ fn inline_groups(value: &str, ids: &[String], path: &str) -> Result<Vec<InlineGr
     Ok(groups)
 }
 
+fn absorb_inline(value: &str, ids: &mut Vec<String>, known: &[String], path: &str) -> Result<(), String> {
+    for group in inline_groups(value, known, path)? {
+        for id in group.ids {
+            if !ids.contains(&id) { ids.push(id); }
+        }
+    }
+    Ok(())
+}
+
 fn restore_inline(value: &str, ids: &[String], path: &str) -> Result<String, String> {
     let groups = inline_groups(value, ids, path)?;
     let mut result = String::new();
@@ -451,9 +485,15 @@ pub(super) fn history_text(value: &str) -> String {
     result
 }
 
-fn text(value: &str, limit: usize) -> Result<(), String> {
-    if value.trim().is_empty() || value.len() > limit || value.contains('\0') {
-        return Err("Copilot returned empty or over-budget text; no data was saved".into());
+fn text(value: &str, limit: usize, path: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("Copilot returned empty text at {path}; no data was saved"));
+    }
+    if value.contains('\0') {
+        return Err(format!("Copilot returned a NUL character at {path}; no data was saved"));
+    }
+    if value.len() > limit {
+        return Err(format!("Copilot returned over-budget text at {path} ({} UTF-8 bytes; limit {limit}); shorten this field. No data was saved", value.len()));
     }
     Ok(())
 }
@@ -487,17 +527,32 @@ fn sources(ids: &[String], permitted: &BTreeSet<String>, allow_empty: bool, path
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(raw: &str, limit: usize) -> Result<T, String> {
-    if raw.len() > limit { return Err("Copilot output exceeded the size budget; no data was saved".into()); }
-    // No brace scraping, markdown stripping or permissive field defaults.
-    // The caller may regenerate once; this parser never repairs model content.
-    serde_json::from_str(raw).map_err(|_| "Copilot returned invalid structured JSON; retry the request".into())
+    if raw.len() > limit {
+        return Err(format!("Copilot JSON exceeded the size budget ({} UTF-8 bytes; limit {limit}); return a shorter complete JSON object. No data was saved", raw.len()));
+    }
+    // Only a single enclosing markdown code fence is removed. No brace scraping
+    // or permissive field defaults; the caller may regenerate once.
+    serde_json::from_str(strip_code_fence(raw)).map_err(|_| "Copilot returned invalid structured JSON; retry the request".into())
+}
+
+fn strip_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix("```").and_then(|rest| rest.strip_suffix("```")) else {
+        return trimmed;
+    };
+    match inner.find('\n') {
+        Some(newline) if inner[..newline].trim().chars().all(|c| c.is_ascii_alphanumeric()) => inner[newline + 1..].trim(),
+        _ => inner.trim(),
+    }
 }
 
 pub(super) fn validate_chunk(raw: &str, chunk: &[EvidencePart]) -> Result<ChunkNote, String> {
-    let mut note: ChunkNote = parse(raw, 5_000)?;
+    let mut note: ChunkNote = parse(raw, MAX_CHUNK_OUTPUT_BYTES)?;
+    let known: Vec<String> = chunk.iter().map(|s| s.id.clone()).collect();
+    absorb_inline(&note.text, &mut note.source_ids, &known, "chunk.text")?;
     normalize_sources(&mut note.source_ids, "chunk.sourceIds")?;
-    text(&note.text, 3_000)?;
-    let permitted = chunk.iter().map(|s| s.id.clone()).collect();
+    text(&note.text, MAX_CHUNK_TEXT_BYTES, "chunk.text")?;
+    let permitted = known.into_iter().collect();
     sources(&note.source_ids, &permitted, false, "chunk.sourceIds")?;
     inline_groups(&note.text, &note.source_ids, "chunk.text")?;
     Ok(note)
@@ -508,25 +563,29 @@ pub(super) fn validate_reply(raw: &str, kind: Kind, evidence: &Evidence) -> Resu
     if !matches!((&reply, kind), (ModelReply::Recap { .. }, Kind::Recap) | (ModelReply::Chat { .. }, Kind::Chat)) {
         return Err("Copilot returned the wrong response kind".into());
     }
+    let known: Vec<String> = evidence.parts.iter().map(|p| p.id.clone()).collect();
+    reply.absorb_inline_sources(&known)?;
     for (path, ids) in reply.source_lists_mut() { normalize_sources(ids, &path)?; }
     // Citation diagnostics take priority over literal owner/deadline checks.
     validate_reply_sources(&reply, &evidence.ids())?;
     for (path, value, ids, _) in reply.text_fields_mut() { inline_groups(value, ids, &path)?; }
     match &reply {
         ModelReply::Recap { recap, action_items } if kind == Kind::Recap => {
-            text(&recap.summary, 6_000)?;
+            text(&recap.summary, 6_000, "recap.summary")?;
             if recap.decisions.len() > 30 || action_items.len() > 40 {
                 return Err("Copilot returned too many decisions or actions".into());
             }
-            for decision in &recap.decisions { text(&decision.text, 1_000)?; }
+            for (index, decision) in recap.decisions.iter().enumerate() {
+                text(&decision.text, 1_000, &format!("recap.decisions[{index}].text"))?;
+            }
             let mut keys = BTreeSet::new();
-            for action in action_items {
-                text(&action.text, 1_000)?;
+            for (index, action) in action_items.iter().enumerate() {
+                text(&action.text, 1_000, &format!("actionItems[{index}].text"))?;
                 if !keys.insert(action_key("", action)) { return Err("Copilot returned duplicate actions".into()); }
                 // Literal evidence is necessary (not sufficient) for an owner or
                 // deadline. Anonymous diarization labels are not people's names.
                 for value in [&action.owner, &action.due].into_iter().flatten() {
-                    text(value, 200)?;
+                    text(value, 200, &format!("actionItems[{index}].owner/due"))?;
                     if !evidence.parts.iter().any(|p| action.source_ids.contains(&p.id) && p.text.contains(value)) {
                         return Err("Copilot supplied an owner or deadline absent from its cited transcript".into());
                     }
@@ -534,7 +593,7 @@ pub(super) fn validate_reply(raw: &str, kind: Kind, evidence: &Evidence) -> Resu
             }
         }
         ModelReply::Chat { text: answer, .. } if kind == Kind::Chat => {
-            text(answer, 8_000)?;
+            text(answer, 8_000, "chat.text")?;
         }
         _ => return Err("Copilot returned the wrong response kind".into()),
     }
@@ -591,7 +650,11 @@ allowedSourceIds is the authoritative allowlist: cite only IDs in it that occur 
 Use unique references in each sourceIds list; never modify, trim or invent source IDs.
 Copy explicit owner/due wording exactly from the cited transcript, never paraphrase it.
 Never invent an owner, deadline, identity or evidence. Anonymous speaker labels are not names.
-text must be at most 3000 UTF-8 bytes; entire JSON at most 5000 bytes; at most 100 unique sourceIds.
+Aim for about 600 characters of concise notes, including inline citations, in the meeting's language.
+For Japanese/Korean/Chinese, each character typically takes 3 UTF-8 bytes; emoji can take 4.
+Hard limits: text at most 6000 UTF-8 bytes; entire JSON at most 7000 UTF-8 bytes; at most 100 unique sourceIds.
+These limits are ceilings, not targets. Combine related points instead of listing every transcript segment.
+If validationFeedback reports a length error, write substantially shorter notes, not the same response again.
 Do not claim that a summary is exhaustive or that an absence in a summary proves an absence in the transcript."#;
 
 pub(super) const REPLY_INSTRUCTIONS: &str = r#"You are a meeting assistant restricted to the supplied meeting evidence.
@@ -617,6 +680,8 @@ Anonymous speaker identifiers are not identities. Do not assign names based on t
 For recap, output at most 30 decisions and 40 actions; do not invent IDs or done flags. Use [] when none supported.
 Limits in UTF-8 bytes: summary 6000, chat text 8000, decision/action text 1000, owner/due 200,
 entire response 16000. Each citation list at most 100 unique IDs.
+Keep comfortably below these ceilings: aim for about 1000 characters in the summary/chat and 150 per decision/action.
+Japanese/Korean/Chinese characters typically take 3 UTF-8 bytes; emoji can take 4.
 When given chunk notes, explicitly disclose that the answer is based on compressed summaries and may omit detail."#;
 
 #[cfg(test)]
@@ -644,6 +709,57 @@ mod tests {
         assert!(restore_inline("[note e99]", &["e1".into()], "chat.sourceIds").is_err());
     }
     fn evidence() -> Evidence { Evidence::new(vec![EvidencePart { id: "s1".into(), offset_seconds: 0.0, text: "Alex will send notes Friday.".into() }]).unwrap() }
+
+    #[test]
+    fn multilingual_chunk_notes_preserve_text_and_reject_only_actual_hard_limits() {
+        let chunk = evidence().parts;
+        for value in ["あ".repeat(1_500), "한".repeat(1_500), "😀".repeat(1_500)] {
+            let raw = serde_json::json!({"text":value, "sourceIds":["s1"]}).to_string();
+            let note = validate_chunk(&raw, &chunk).unwrap();
+            assert_eq!(note.text, value);
+            assert_eq!(note.source_ids, ["s1"]);
+        }
+        let value = "秘".repeat(2_001);
+        let raw = serde_json::json!({"text":value, "sourceIds":["s1"]}).to_string();
+        let error = validate_chunk(&raw, &chunk).unwrap_err();
+        assert!(error.contains("chunk.text") && error.contains("6003") && error.contains("6000"));
+        assert!(!error.contains('秘'));
+        let empty = validate_chunk(r#"{"text":" ","sourceIds":["s1"]}"#, &chunk).unwrap_err();
+        assert!(empty.contains("empty text at chunk.text"));
+        assert!(!empty.contains("over-budget"));
+        let raw = serde_json::json!({"text":"あ".repeat(1_500), "sourceIds":["foreign"]}).to_string();
+        assert!(validate_chunk(&raw, &chunk).unwrap_err().contains("unknown"));
+    }
+
+    #[test]
+    fn maximum_chunk_note_outputs_still_fit_the_synthesis_input_budget() {
+        let mut notes = Vec::new();
+        let mut permitted = BTreeSet::new();
+        for index in 0..MAX_CHUNKS {
+            let chunk: Vec<_> = (0..100).map(|id| EvidencePart {
+                id: format!("e{}", index * 100 + id + 1),
+                offset_seconds: 0.0, text: "Synthetic evidence".into(),
+            }).collect();
+            let ids: Vec<_> = chunk.iter().map(|part| part.id.clone()).collect();
+            let mut note = ChunkNote { text: "\"\n".repeat(1_500), source_ids: ids };
+            let size = serde_json::to_vec(&note).unwrap().len();
+            assert!(size <= MAX_CHUNK_OUTPUT_BYTES);
+            note.text.push_str(&"a".repeat(MAX_CHUNK_OUTPUT_BYTES - size));
+            let raw = serde_json::to_string(&note).unwrap();
+            assert_eq!(raw.len(), MAX_CHUNK_OUTPUT_BYTES);
+            let note = validate_chunk(&raw, &chunk).unwrap();
+            permitted.extend(note.source_ids.iter().cloned());
+            notes.push(note);
+        }
+        let history = serde_json::json!([{"role":"user", "text":"h".repeat(MAX_HISTORY_BYTES - 100)}]);
+        assert!(history.to_string().len() <= MAX_HISTORY_BYTES);
+        let input = serde_json::json!({
+            "task":"recap", "question":"\"".repeat(4_000), "chunkNotes":notes,
+            "history":history, "allowedSourceIds":permitted,
+            "notice":"Every transcript chunk was summarized; summaries are lossy. Do not claim exhaustive detail."
+        });
+        assert!(input.to_string().len() + REPLY_INSTRUCTIONS.len() <= MAX_INPUT_BYTES);
+    }
 
     #[test]
     fn consent_and_request_validation_are_local() {
@@ -726,7 +842,7 @@ mod tests {
 
     #[test]
     fn oversized_unicode_segment_is_not_truncated() {
-        let original = "회의😀".repeat(4000);
+        let original = "회의😀".repeat(12_000);
         let e = Evidence::new(vec![EvidencePart { id: "s".into(), offset_seconds: 1.0, text: original.clone() }]).unwrap();
         let chunks = e.chunks().unwrap();
         assert!(chunks.len() > 1);
@@ -1008,7 +1124,7 @@ mod tests {
     fn split_segment_across_chunks_keeps_shared_request_alias_and_roundtrips() {
         let mut parts = uuid_evidence().parts;
         parts.truncate(2);
-        parts[0].text = "회의😀".repeat(4000);
+        parts[0].text = "회의😀".repeat(12_000);
         let original = Evidence::new(parts).unwrap();
         let before = serde_json::to_string(&original.parts).unwrap();
         let (model, map) = original.for_model().unwrap();
@@ -1085,7 +1201,7 @@ mod tests {
     fn inline_unknown_mixed_malformed_and_reserved_groups_fail_closed() {
         let (model, _) = uuid_evidence().for_model().unwrap();
         for answer in ["Claim [e1, e99]", "Claim ［e1、e99］", "Claim 【e1, unknown】",
-            "Claim [e10]", "Claim [E1]", "Claim [e01]", "Claim ［ｅ１］", "Claim [e１]",
+            "Claim [E1]", "Claim [e01]", "Claim ［ｅ１］", "Claim [e１]",
             "Claim [e1-e2]", "Claim [e1", "Claim ［e1]", "Claim [e1, original-uuid]",
             "Claim [[cite:v1:1]]", "Claim [[cite:v2:1]]", "Claim [[cite:broken"] {
             let raw = serde_json::json!({"kind":"chat", "text":answer, "sourceIds":["e1"]}).to_string();
@@ -1101,6 +1217,24 @@ mod tests {
     }
 
     #[test]
+    fn known_inline_citations_missing_from_source_list_are_absorbed_and_fences_unwrapped() {
+        let (model, map) = uuid_evidence().for_model().unwrap();
+        let raw = "```json\n{\"kind\":\"chat\",\"text\":\"Claim [e10] and [e1]\",\"sourceIds\":[\"e1\"]}\n```";
+        let mut reply = validate_reply(raw, Kind::Chat, &model).unwrap();
+        reply.restore_source_ids(&map).unwrap();
+        let ModelReply::Chat { text, source_ids } = reply else { panic!("chat") };
+        assert_eq!(text, "Claim [[cite:v1:2]] and [[cite:v1:1]]");
+        assert_eq!(source_ids, [model_original(&map, "e1"), model_original(&map, "e10")]);
+        let note = validate_chunk(r#"{"text":"Note [e2]","sourceIds":["e1"]}"#, &model.parts).unwrap();
+        assert_eq!(note.source_ids, ["e1", "e2"]);
+        // Absorbed IDs must still pass the narrower synthesis allowlist.
+        let reply = validate_reply(r#"{"kind":"chat","text":"Claim [e3]","sourceIds":["e1"]}"#, Kind::Chat, &model).unwrap();
+        assert!(validate_reply_sources(&reply, &BTreeSet::from(["e1".into()])).is_err());
+    }
+
+    fn model_original(map: &BTreeMap<String, String>, alias: &str) -> String { map[alias].clone() }
+
+    #[test]
     fn inline_recap_decisions_actions_and_chunks_validate_their_own_lists() {
         let (model, map) = uuid_evidence().for_model().unwrap();
         let raw = serde_json::json!({"kind":"recap", "recap":{"summary":"Summary [e1]", "sourceIds":["e1"],
@@ -1108,7 +1242,7 @@ mod tests {
             "actionItems":[{"text":"Send notes ［e1，e10］", "owner":"Alex", "due":"Friday", "sourceIds":["e10","e1"]}]});
         for pointer in ["/recap/summary", "/recap/decisions/0/text", "/actionItems/0/text"] {
             let mut bad = raw.clone();
-            *bad.pointer_mut(pointer).unwrap() = serde_json::json!("Claim [e12]");
+            *bad.pointer_mut(pointer).unwrap() = serde_json::json!("Claim [e13]");
             assert!(validate_reply(&bad.to_string(), Kind::Recap, &model).is_err());
         }
         let mut reply = validate_reply(&raw.to_string(), Kind::Recap, &model).unwrap();

@@ -183,11 +183,14 @@ implements `select_fast_transcription_audio` and `transcribe_fast_audio`.
 The batch UI uses Azure Speech Fast Transcription, not local Foundry Local.
 
 1. Validate the selected WAV, MP3, or MP4 and the configured Azure endpoint.
-  The app enforces the 250 MB and two-hour limits.
+  Files above Meetly's per-request thresholds (250 MB or two hours), or with
+  unknown duration, are re-encoded
+  locally into mono speech-quality MP3 parts (under two hours each).
 2. Require explicit upload consent. For MP4, extract MP3 locally with FFmpeg
   before sending audio.
-3. Acquire an Azure token and upload directly to Azure Speech using `reqwest`
-  multipart data. Azure Blob Storage and SAS URLs are not used.
+3. Acquire an Azure token and stream each part directly to Azure Speech using
+  `reqwest` multipart data (up to three parts in parallel), then merge phrases
+  with each part's start offset. Azure Blob Storage and SAS URLs are not used.
 4. Parse timestamped phrases and optional anonymous speaker IDs, retain a local
   audio copy, and save a new meeting marked `azure-fast`.
 
@@ -217,7 +220,8 @@ entry. It fixes what the answer can cite while recording continues:
 * Chat remains available during recording once confirmed text exists. Startup,
   saving, and conflicting operations can temporarily disable submission.
 * Each Send includes the current transcript evidence, not only the new segments.
-  Longer transcripts are processed in chunks before answer synthesis.
+  Transcripts up to about 80 KB (roughly an hour) are answered in one request;
+  longer transcripts are summarized in parallel chunks before answer synthesis.
 * Speech appended during a request is available on the next submission. It is not
   pushed into the in-flight model session. There is no automatic background upload
   or delta-only transcript synchronization.
@@ -234,25 +238,27 @@ repository discovery, and persistent agent memory. Follow-up context comes from
 explicitly supplied local history, not an indefinitely running chat session.
 Responses are shown only after validation and local commit, not streamed token by
 token. Request-local citation IDs are validated and mapped back to transcript IDs;
-at most one extra validation retry is allowed per submission. Long meetings can
-therefore consume multiple provider requests and additional usage allowance.
+at most one extra validation retry is allowed per step (each chunk and the final
+answer). Long meetings can therefore consume multiple provider requests and
+additional usage allowance.
 
 ### Claim References
 
 A **claim reference** is a timestamp next to an individual supported statement,
 so its transcript evidence can be previewed and played without searching a long
 source list. New model replies use `[e1, e10]` brackets (Japanese `［］` / `【】`
-and comma variants are accepted). Every reference must occur in that text field's
-validated `sourceIds`; synthesis is additionally restricted to sources retained
-in chunk notes. Unknown or mixed-invalid brackets reject the response rather than
-silently dropping evidence.
+and comma variants are accepted). A valid reference missing from that text
+field's `sourceIds` is added to the list, which is then validated; synthesis is
+additionally restricted to sources retained in chunk notes. A single enclosing
+markdown code fence around the JSON reply is tolerated. Unknown or mixed-invalid
+brackets reject the response rather than silently dropping evidence.
 
 Before saving a new reply, Rust converts these brackets to `[[cite:v1:1,2]]`:
 the numbers address the **saved field's sourceIds list**, not transcript positions.
 That list is restored to original transcript IDs with a single exact lookup in
 the request-local alias map. The model cannot emit this reserved marker syntax.
 Markers and source lists must remain paired; text without markers gets no invented
-claim mapping. Existing output limits and the single retry budget still apply.
+claim mapping. Existing output limits and the per-step retry budget still apply.
 This validates source identity and placement, not the factual entailment of a claim.
 
 The UI renders timestamp buttons using React text nodes, previews source text on
