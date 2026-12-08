@@ -386,6 +386,89 @@ pub(crate) fn encode_mp3(app: &AppHandle, source: &Path, destination: &Path) -> 
     run_ffmpeg_command(&mut command, "encode MP3 audio")
 }
 
+/// Reads the container duration from FFmpeg's input banner without decoding.
+pub(crate) fn probe_duration(app: &AppHandle, source: &Path) -> Result<Option<Duration>> {
+    let ffmpeg = ffmpeg_path(app)?;
+    let mut command = Command::new(ffmpeg);
+    command
+        .arg("-hide_banner")
+        .arg("-i")
+        .arg(source)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    suppress_console_window(&mut command);
+    // FFmpeg exits non-zero without an output file; only stderr matters here.
+    let output = command.output().context("Could not start FFmpeg to inspect audio duration")?;
+    Ok(parse_ffmpeg_duration(&String::from_utf8_lossy(&output.stderr)))
+}
+
+pub(crate) fn parse_ffmpeg_duration(banner: &str) -> Option<Duration> {
+    let value = banner.split("Duration:").nth(1)?.split(',').next()?.trim();
+    let mut fields = value.split(':');
+    let hours: f64 = fields.next()?.parse().ok()?;
+    let minutes: f64 = fields.next()?.parse().ok()?;
+    let seconds: f64 = fields.next()?.parse().ok()?;
+    let total = hours * 3600.0 + minutes * 60.0 + seconds;
+    (total.is_finite() && total > 0.0).then(|| Duration::from_secs_f64(total))
+}
+
+/// A compact mono MP3 part and its start offset in the source, in seconds.
+pub(crate) struct AudioPart {
+    pub path: PathBuf,
+    pub start_seconds: f64,
+}
+
+/// Re-encodes the audio track into speech-quality mono MP3 parts so files of
+/// any size or length fit the per-request Fast Transcription limits.
+pub(crate) fn split_speech_audio(
+    app: &AppHandle,
+    source: &Path,
+    folder: &Path,
+    segment_seconds: u64,
+) -> Result<Vec<AudioPart>> {
+    let ffmpeg = ffmpeg_path(app)?;
+    let list = folder.join("parts.csv");
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(["-hide_banner", "-loglevel", "warning", "-y", "-i"])
+        .arg(source)
+        .args([
+            "-vn", "-ac", "1", "-ar", "16000", "-codec:a", "libmp3lame", "-b:a", "48k",
+            "-f", "segment", "-reset_timestamps", "1", "-segment_list_type", "csv",
+        ])
+        .arg("-segment_time")
+        .arg(segment_seconds.to_string())
+        .arg("-segment_list")
+        .arg(&list)
+        .arg(folder.join("part-%04d.mp3"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    suppress_console_window(&mut command);
+    run_ffmpeg_command(&mut command, "prepare audio for transcription")?;
+    let parts = parse_segment_list(&std::fs::read_to_string(&list)?, folder)?;
+    if parts.is_empty() {
+        return Err(anyhow!("FFmpeg produced no audio to transcribe"));
+    }
+    Ok(parts)
+}
+
+pub(crate) fn parse_segment_list(csv: &str, folder: &Path) -> Result<Vec<AudioPart>> {
+    csv.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut fields = line.rsplitn(3, ',');
+            let _end = fields.next();
+            let start = fields.next().and_then(|value| value.trim().parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or_else(|| anyhow!("FFmpeg returned an invalid segment list"))?;
+            let name = fields.next().map(|value| value.trim().trim_matches('"'))
+                .and_then(|value| Path::new(value).file_name())
+                .ok_or_else(|| anyhow!("FFmpeg returned an invalid segment list"))?;
+            Ok(AudioPart { path: folder.join(name), start_seconds: start })
+        })
+        .collect()
+}
+
 pub(crate) fn concatenate_audio(
     app: &AppHandle,
     first: &Path,

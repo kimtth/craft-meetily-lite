@@ -35,7 +35,7 @@ npm run tauri:dev
 ## Transcription
 
 * **Foundry Local:** prepare a speech model in Settings for on-device transcription.
-* **Azure Speech:** sign in with Azure CLI and assign the `Cognitive Services User` role. Supports live transcription and WAV, MP3, or MP4 files up to 250 MB and two hours.
+* **Azure Speech:** sign in with Azure CLI and assign the `Cognitive Services User` role. Supports live transcription and WAV, MP3, or MP4 files of any size; audio over 250 MB or two hours is compressed and split locally before upload.
 * **Retranscribe:** creates a new meeting, preserving the original audio and text. Optional speaker separation and local speaker names are supported.
 * On Windows 11, microphone capture follows the mute state of an available active Teams call.
 
@@ -50,8 +50,11 @@ Ask questions during or after recording, generate recaps and action items, and f
 1. Sign in with `gh auth login` using a Copilot-enabled account.
 2. Open **Meeting Assistant**. Choose an account under **Account & details** if needed, then click **Check status** and select a model.
 3. Ask a question or generate a recap. **Clear session** removes only assistant history, not the recording or transcript.
+4. Click **Export chat** to save the complete saved conversation as a local Markdown (`.md`) file, with speaker roles and readable source timestamps. Drafts and pending answers are excluded; exporting does not contact Copilot.
 
 Powered by GitHub Copilot, not Microsoft 365 Copilot. Generation sends transcript context and conversation history to GitHub; usage charges and organization policies apply. Status checks do not send meeting content. History is saved locally.
+
+If Copilot returns an answer that is too long or malformed, Meetly retries that step once and asks for a shorter answer. Nothing from a failed attempt is saved.
 
 ## Screen recording
 

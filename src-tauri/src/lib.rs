@@ -356,6 +356,7 @@ pub fn run() {
             commands::meetings::update_meeting_language,
             commands::delete_meeting,
             commands::export_transcript,
+            commands::export_assistant_chat,
             commands::export_audio,
             commands::open_meeting_folder,
             commands::play_recording,

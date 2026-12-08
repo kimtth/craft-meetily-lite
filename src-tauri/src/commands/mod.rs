@@ -35,8 +35,12 @@ const TRANSCRIPT_SAMPLE_RATE: f64 = 16_000.0;
 const AUDIO_DEVICE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const AUDIO_THREAD_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 type ScreenAudioCaptureHandle = (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>);
+// Per-request Azure Speech Fast Transcription limits. Larger or longer media is
+// split locally into parts (with margin below the two-hour limit).
 const FAST_TRANSCRIPTION_MAX_BYTES: u64 = 250 * 1024 * 1024;
 const FAST_TRANSCRIPTION_MAX_DURATION: Duration = Duration::from_secs(2 * 60 * 60);
+const FAST_TRANSCRIPTION_PART_SECONDS: u64 = 110 * 60;
+const FAST_TRANSCRIPTION_PARALLEL_PARTS: usize = 3;
 
 fn now_string() -> String {
     Utc::now().to_rfc3339()
@@ -94,12 +98,7 @@ fn fast_transcription_file_details(path: &Path) -> Result<(String, u64, Duration
     if metadata.len() == 0 {
         return Err("The selected audio file is empty.".to_string());
     }
-    if metadata.len() > FAST_TRANSCRIPTION_MAX_BYTES {
-        return Err(
-            "The selected file exceeds the 250 MB Azure Speech Fast Transcription limit."
-                .to_string(),
-        );
-    }
+    // No size or length rejection: oversized media is split before upload.
     let duration = if extension == "mp4" {
         Duration::ZERO
     } else {
@@ -112,12 +111,6 @@ fn fast_transcription_file_details(path: &Path) -> Result<(String, u64, Duration
             // do not decode the entire recording just to select/upload it.
             .unwrap_or(Duration::ZERO)
     };
-    if duration > FAST_TRANSCRIPTION_MAX_DURATION {
-        return Err(
-            "The selected audio is longer than the 2 hour Azure Speech Fast Transcription limit."
-                .to_string(),
-        );
-    }
     Ok((extension, metadata.len(), duration))
 }
 
@@ -513,6 +506,37 @@ pub(crate) fn export_transcript(
 
     let path = PathBuf::from(path.to_string());
     fs::write(&path, text).map_err(|error| error.to_string())?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub(crate) fn export_assistant_chat(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    markdown: String,
+) -> Result<Option<String>, String> {
+    if markdown.trim().is_empty() || markdown.len() > 4_000_000 {
+        return Err("Chat export is empty or exceeds the 4 MB export limit.".to_string());
+    }
+    let meeting = {
+        let store = state.store.lock().map_err(|_| "Store lock poisoned".to_string())?;
+        find_meeting(&store, &meeting_id).map_err(|error| error.to_string())?
+    };
+    let stem = safe_file_stem(&meeting.title);
+    let default_name = format!("{}-assistant-chat.md", if stem.is_empty() { "meeting" } else { &stem });
+    let Some(path) = app
+        .dialog()
+        .file()
+        .add_filter("Markdown", &["md"])
+        .set_file_name(&default_name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path.to_string());
+    fs::write(&path, markdown)
+        .map_err(|error| format!("Could not export assistant chat: {error}"))?;
     Ok(Some(path.to_string_lossy().to_string()))
 }
 

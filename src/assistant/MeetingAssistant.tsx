@@ -4,6 +4,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import type { KeyboardEvent } from 'react';
 import type { Meeting, TranscriptSegment } from '../types';
 import { CitationSources, CitationText } from './Citations';
+import { assistantChatMarkdown } from './export';
 import './assistant.css';
 
 // IPC contracts from copilot/schema.rs. Keep these private to this component.
@@ -154,7 +155,7 @@ function MeetingAssistantSession({ meeting, onSeek, onClose, recording = false, 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
-  const [operation, setOperation] = useState<'status' | 'recap' | 'chat' | 'done' | 'clear' | null>(null);
+  const [operation, setOperation] = useState<'status' | 'recap' | 'chat' | 'done' | 'clear' | 'export' | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [reload, setReload] = useState(0);
   const alive = useRef(false);
@@ -323,6 +324,17 @@ function MeetingAssistantSession({ meeting, onSeek, onClose, recording = false, 
     } finally { finish(); }
   }
 
+  async function exportChat() {
+    if (!ready || !data?.messages.length || !begin('export')) return;
+    try {
+      const markdown = assistantChatMarkdown(meeting, data.messages, sources, !!stale);
+      const path = await invoke<string | null>('export_assistant_chat', { meetingId: meeting.id, markdown });
+      if (alive.current && path) setNotice(`Chat exported to ${path}`);
+    } catch (reason) {
+      if (alive.current) setError(errorText(reason));
+    } finally { finish(); }
+  }
+
   async function toggleAction(action: ActionItem) {
     if (!ready || !begin('done')) return;
     const meetingId = meeting.id;
@@ -359,6 +371,9 @@ function MeetingAssistantSession({ meeting, onSeek, onClose, recording = false, 
     <header className="ma-heading">
       <div className="ma-brand"><Sparkles size={20} aria-hidden="true" /><h2 id={`${prefix}-heading`}>Meeting Assistant</h2></div>
       {recording && <span className="ma-live"><span aria-hidden="true" />Recording</span>}
+      <button type="button" className="ma-clear" disabled={!ready || !data?.messages.length}
+        title="Save this meeting's saved chat as a local Markdown (.md) file. No Copilot request."
+        onClick={() => void exportChat()}>{operation === 'export' ? 'Exporting…' : 'Export chat'}</button>
       <button type="button" className="ma-clear" disabled={disabled || busy || loading}
         onClick={() => setConfirmClear(true)}>Clear session</button>
       {onClose && <button type="button" className="ma-icon" onClick={onClose} aria-label="Close meeting assistant" title="Close meeting assistant"><X size={18} aria-hidden="true" /></button>}
@@ -424,7 +439,7 @@ function MeetingAssistantSession({ meeting, onSeek, onClose, recording = false, 
         <p className="ma-muted">Status checks may contact GitHub for authentication and models. They do not send your transcript or generate answers.</p>
         {status && <p className="ma-muted"><strong>{status.authenticated ? 'Authenticated' : 'Unavailable'}</strong> — {status.detail}</p>}
         <p className="ma-muted">Send or Generate sends this meeting’s transcript, question and assistant history to GitHub Copilot. Nothing is sent automatically.</p>
-        <p className="ma-muted">Copilot usage may incur charges or consume your allowance. Long transcripts may need multiple paid requests and at most one validation retry per submission.</p>
+        <p className="ma-muted">Copilot usage may incur charges or consume your allowance. Long transcripts may need multiple paid requests and at most one validation retry per step.</p>
         <p className="ma-muted">History is saved locally. No automatic authentication or generation. Saved answers do not record the model selection. Closing or switching meetings does not cancel an in-flight request.</p>
       </div>
     </div>

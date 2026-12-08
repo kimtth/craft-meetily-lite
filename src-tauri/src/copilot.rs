@@ -15,14 +15,14 @@ use tokio::sync::Semaphore;
 
 // Bound paid work across meetings as well as within one meeting.
 static RUNTIME_SLOTS: OnceLock<Semaphore> = OnceLock::new();
+const MAX_PARALLEL_CHUNKS: usize = 4;
 
-// One extra paid turn at most across the entire user request, not per chunk.
+// At most one extra paid turn per stage (each chunk, and the final answer).
 // Retry only validation failures using the original evidence and safe validator
 // feedback; never feed rejected output back as instructions or persist it.
 async fn generate_validated<T, F, Fut, V>(
     mut input: serde_json::Value,
     stage: &str,
-    retry_used: &mut bool,
     mut generate: F,
     validate: V,
 ) -> Result<T, String>
@@ -31,18 +31,19 @@ where
     Fut: Future<Output = Result<String, String>>,
     V: Fn(&str) -> Result<T, String>,
 {
+    let mut retry_used = false;
     loop {
         let raw = generate(input.clone()).await.map_err(|error| format!("{stage}: {error}"))?;
         match validate(&raw) {
             Ok(value) => return Ok(value),
-            Err(error) if !*retry_used => {
-                *retry_used = true;
+            Err(error) if !retry_used => {
+                retry_used = true;
                 input["validationFeedback"] = json!({
                     "error": error,
-                    "instruction": "Regenerate from the supplied evidence. Use only exact allowedSourceIds supporting each claim. Do not invent missing evidence. Follow the required JSON shape and byte limits."
+                    "instruction": "Regenerate from the supplied evidence. Use only exact allowedSourceIds supporting each claim. Do not invent missing evidence. Follow the required JSON shape. If a length limit was exceeded, substantially shorten the named field and use fewer concise points. UTF-8 bytes are not characters: Japanese/Korean/Chinese usually take 3 bytes per character, emoji up to 4. Return a complete shorter JSON object, never a truncated one."
                 });
             }
-            Err(error) => return Err(format!("{stage}: {error}. The request's single validation retry has been used; existing saved results are unchanged.")),
+            Err(error) => return Err(format!("{stage}: {error}. The validation retry for this step has been used; existing saved results are unchanged.")),
         }
     }
 }
@@ -182,20 +183,30 @@ pub(crate) async fn ask_copilot(
             None => status.models[0].id.clone(),
         };
         let mut notes = Vec::new();
-        let mut retry_used = false;
         if chunks.len() > 1 {
+            check_current(&state, &meeting_id, &snapshot)?;
+            // Chunks are independent, so summarize them concurrently; the
+            // result order matches chunk order.
+            let parts = chunks.len();
+            let chunk_slots = Semaphore::new(MAX_PARALLEL_CHUNKS);
+            let mut pending = Vec::with_capacity(parts);
             for (index, chunk) in chunks.iter().enumerate() {
-                check_current(&state, &meeting_id, &snapshot)?;
-                let permitted: BTreeSet<_> = chunk.iter().map(|part| part.id.clone()).collect();
-                let input = json!({"task":"chunk", "part":index + 1,
-                    "parts":chunks.len(), "question":prompt, "transcript":chunk,
-                    "allowedSourceIds":permitted});
-                let note = generate_validated(input, &format!("Transcript chunk {}/{}", index + 1, chunks.len()),
-                    &mut retry_used,
-                    |input| runtime.generate(&chosen, schema::CHUNK_INSTRUCTIONS, input),
-                    |raw| schema::validate_chunk(raw, chunk)).await?;
-                notes.push(note);
+                let (runtime, chosen, prompt, slots) = (&runtime, &chosen, &prompt, &chunk_slots);
+                pending.push(async move {
+                    let _slot = slots.acquire().await.map_err(|error| error.to_string())?;
+                    let permitted: BTreeSet<_> = chunk.iter().map(|part| part.id.clone()).collect();
+                    let input = json!({"task":"chunk", "part":index + 1,
+                        "parts":parts, "question":prompt, "transcript":chunk,
+                        "allowedSourceIds":permitted,
+                        "outputLimits":{"maxTextUtf8Bytes":schema::MAX_CHUNK_TEXT_BYTES,
+                            "maxJsonUtf8Bytes":schema::MAX_CHUNK_OUTPUT_BYTES,
+                            "targetTextCharacters":600}});
+                    generate_validated(input, &format!("Transcript chunk {}/{}", index + 1, parts),
+                        |input| runtime.generate(chosen, schema::CHUNK_INSTRUCTIONS, input),
+                        |raw| schema::validate_chunk(raw, chunk)).await
+                });
             }
+            notes = futures_util::future::try_join_all(pending).await?;
         }
         check_current(&state, &meeting_id, &snapshot)?;
         let permitted: BTreeSet<String> = if notes.is_empty() {
@@ -211,7 +222,7 @@ pub(crate) async fn ask_copilot(
                 "chunkNotes":notes, "history":history, "allowedSourceIds":permitted,
                 "notice":"Every transcript chunk was summarized; summaries are lossy. Do not claim exhaustive detail."})
         };
-        let reply = generate_validated(input, "Final meeting answer", &mut retry_used,
+        let reply = generate_validated(input, "Final meeting answer",
             |input| runtime.generate(&chosen, schema::REPLY_INSTRUCTIONS, input),
             |raw| {
                 let mut reply = schema::validate_reply(raw, kind, &model_evidence)?;
@@ -334,9 +345,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let _guard = storage::lock(root.path(), &entry.id).unwrap();
         let mut saved = storage::load(root.path(), &entry.id).unwrap();
-        let mut used = false;
         let input = json!({"transcript":evidence.parts, "allowedSourceIds":["e1", "e2"]});
-        let inference = generate_validated(input, "Synthetic answer", &mut used, |input| {
+        let inference = generate_validated(input, "Synthetic answer", |input| {
             let live = live.clone();
             let root = root.path();
             let id = &entry.id;
@@ -439,11 +449,9 @@ mod tests {
             r#"{"text":"Synthetic fact","sourceIds":["e1","e1"]}"#,
         ]);
         let input = json!({"transcript":chunk(), "allowedSourceIds":["e1"]});
-        let mut used = false;
-        let note = generate_validated(input.clone(), "Transcript chunk 1/2", &mut used,
+        let note = generate_validated(input.clone(), "Transcript chunk 1/2",
             |input| { inputs.borrow_mut().push(input); ready(Ok(outputs.pop_front().unwrap().to_string())) },
             |raw| schema::validate_chunk(raw, &chunk())).await.unwrap();
-        assert!(used);
         assert_eq!(note.source_ids, ["e1"]);
         let inputs = inputs.borrow();
         assert_eq!(inputs.len(), 2);
@@ -456,10 +464,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_budget_is_shared_across_chunks_and_final_answer() {
-        let mut used = false;
+    async fn oversized_multilingual_note_retry_gets_exact_limits_without_rejected_content() {
+        let inputs = RefCell::new(Vec::new());
+        let short = "あ".repeat(1_500);
+        let mut outputs = VecDeque::from([
+            json!({"text":"秘".repeat(2_001), "sourceIds":["e1"]}).to_string(),
+            json!({"text":short, "sourceIds":["e1"]}).to_string(),
+        ]);
+        let input = json!({"transcript":chunk(), "allowedSourceIds":["e1"]});
+        let note = generate_validated(input.clone(), "Transcript chunk 1/2",
+            |value| { inputs.borrow_mut().push(value); ready(Ok(outputs.pop_front().unwrap())) },
+            |raw| schema::validate_chunk(raw, &chunk())).await.unwrap();
+        assert_eq!(note.text, short);
+        let inputs = inputs.borrow();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[1]["transcript"], input["transcript"]);
+        let feedback = inputs[1]["validationFeedback"].to_string();
+        for expected in ["chunk.text", "6003", "6000", "substantially shorten", "UTF-8"] {
+            assert!(feedback.contains(expected), "{expected}");
+        }
+        assert!(!feedback.contains('秘'));
+    }
+
+    #[tokio::test]
+    async fn each_stage_gets_exactly_one_validation_retry() {
         let mut calls = 0;
-        let result = generate_validated(json!({}), "Transcript chunk 2/3", &mut used,
+        let result = generate_validated(json!({}), "Transcript chunk 2/3",
             |_| { calls += 1; ready(Ok(r#"{"text":"Invalid","sourceIds":[]}"#.to_string())) },
             |raw| schema::validate_chunk(raw, &chunk())).await;
         assert_eq!(calls, 2);
@@ -467,34 +497,31 @@ mod tests {
         assert!(error.contains("Transcript chunk 2/3"));
         assert!(error.contains("missing"));
         assert!(error.contains("existing saved results are unchanged"));
+        // A failed chunk retry does not consume the final answer's retry.
         let mut final_calls = 0;
-        let result = generate_validated(json!({}), "Final meeting answer", &mut used,
+        let result = generate_validated(json!({}), "Final meeting answer",
             |_| { final_calls += 1; ready(Ok("not JSON".to_string())) },
             |raw| schema::validate_chunk(raw, &chunk())).await;
         assert!(result.is_err());
-        assert_eq!(final_calls, 1);
+        assert_eq!(final_calls, 2);
     }
 
     #[tokio::test]
     async fn successful_validation_never_spends_retry_budget() {
-        let mut used = false;
         let mut calls = 0;
-        generate_validated(json!({}), "Chunk", &mut used,
+        generate_validated(json!({}), "Chunk",
             |_| { calls += 1; ready(Ok(r#"{"text":"Synthetic","sourceIds":["e1"]}"#.into())) },
             |raw| schema::validate_chunk(raw, &chunk())).await.unwrap();
         assert_eq!(calls, 1);
-        assert!(!used);
     }
 
     #[tokio::test]
     async fn transport_errors_do_not_trigger_paid_validation_retries() {
-        let mut used = false;
         let mut calls = 0;
-        let error = generate_validated(json!({}), "Final meeting answer", &mut used,
+        let error = generate_validated(json!({}), "Final meeting answer",
             |_| { calls += 1; ready(Err("Service unavailable".into())) },
             |raw| schema::validate_chunk(raw, &chunk())).await.unwrap_err();
         assert_eq!(calls, 1);
-        assert!(!used);
         assert!(error.contains("Final meeting answer: Service unavailable"));
     }
 }

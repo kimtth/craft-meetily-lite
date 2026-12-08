@@ -2344,6 +2344,7 @@ dependencies = [
  "dirs 5.0.1",
  "foundry-local-sdk",
  "fs2",
+ "futures-util",
  "github-copilot-sdk",
  "hound",
  "reqwest 0.12.28",
