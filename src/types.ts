@@ -22,6 +22,8 @@ export type Meeting = {
   captureMode: string;
   language: string;
   transcriptionEngine?: MeetingTranscriptionEngine;
+  /** Set when the meeting plays another meeting's recording; deleted with that meeting. */
+  audioSourceMeetingId?: string | null;
 };
 
 export type MeetingTranscriptionEngine = 'foundryLocal' | 'azure' | 'azure-fast';

@@ -218,10 +218,26 @@ pub(crate) async fn transcribe_fast_audio(
     subscription_id: Option<String>,
     diarization: Option<bool>,
     upload_consent: Option<bool>,
+    source_meeting_id: Option<String>,
 ) -> Result<Meeting, String> {
     let definition = fast_transcription_definition(&language, diarization, upload_consent)?;
     let endpoint = fast_transcription_endpoint(&endpoint)?;
     let locale = language.trim().to_string();
+    // A retranscription plays the source meeting's recording instead of
+    // copying it; the audio belongs to the root source meeting.
+    let shared_audio_owner = match source_meeting_id.as_deref() {
+        Some(source_id) => {
+            let store = state.store.lock().map_err(|_| "Store lock poisoned".to_string())?;
+            let source_meeting = store.meetings.iter().find(|meeting| meeting.id == source_id)
+                .ok_or_else(|| "The meeting to retranscribe no longer exists.".to_string())?;
+            if !source_meeting.has_audio || source_meeting.recording_path.as_deref() != Some(path.as_str()) {
+                return Err("The meeting's saved audio changed. Select Retranscribe again.".to_string());
+            }
+            Some(source_meeting.audio_source_meeting_id.clone().unwrap_or_else(|| source_meeting.id.clone()))
+        }
+        None => None,
+    };
+    let shared_audio_path = path.clone();
     let mut source = PathBuf::from(path);
     let _ = app.emit(
         "fast-transcription-progress",
@@ -353,13 +369,18 @@ pub(crate) async fn transcribe_fast_audio(
             "phase": "saving", "detail": "Saving audio and transcript locally."
         }),
     );
-    let recording_path =
-        state
-            .data_dir
-            .join("recordings")
-            .join(format!("fast-{}.{}", Uuid::new_v4(), extension));
-    let recording_guard = TemporaryMediaFile::new(recording_path.clone());
-    fs::copy(&source, &recording_path).map_err(|error| error.to_string())?;
+    let recording_guard = match shared_audio_owner {
+        Some(_) => None,
+        None => {
+            let recording_path = state
+                .data_dir
+                .join("recordings")
+                .join(format!("fast-{}.{}", Uuid::new_v4(), extension));
+            let guard = TemporaryMediaFile::new(recording_path.clone());
+            fs::copy(&source, &recording_path).map_err(|error| error.to_string())?;
+            Some((recording_path, guard))
+        }
+    };
     let mut meeting = make_meeting(MeetingOptions {
         title,
         audio_device_id: None,
@@ -372,13 +393,24 @@ pub(crate) async fn transcribe_fast_audio(
     });
     meeting.duration_seconds = duration_seconds;
     meeting.transcript = transcript;
-    meeting.has_audio = true;
-    meeting.recording_path = Some(recording_path.to_string_lossy().to_string());
+    if let Some((recording_path, _)) = &recording_guard {
+        meeting.has_audio = true;
+        meeting.recording_path = Some(recording_path.to_string_lossy().to_string());
+    }
     let persist_result = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| "Store lock poisoned".to_string())?;
+        if let Some(owner) = &shared_audio_owner {
+            // If the source was deleted during transcription, keep the result
+            // as a transcript-only meeting.
+            if store.meetings.iter().any(|item| &item.id == owner) && Path::new(&shared_audio_path).is_file() {
+                meeting.has_audio = true;
+                meeting.recording_path = Some(shared_audio_path.clone());
+                meeting.audio_source_meeting_id = Some(owner.clone());
+            }
+        }
         store.meetings.insert(0, meeting.clone());
         let persist = write_store(&state.data_dir, &store);
         if persist.is_err() {
@@ -387,7 +419,9 @@ pub(crate) async fn transcribe_fast_audio(
         persist
     };
     persist_result.map_err(|error| error.to_string())?;
-    recording_guard.keep();
+    if let Some((_, guard)) = recording_guard {
+        guard.keep();
+    }
     drop(temporary_source);
     Ok(meeting)
 }

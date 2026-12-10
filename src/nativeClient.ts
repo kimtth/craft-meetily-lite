@@ -329,6 +329,7 @@ export async function transcribeFastAudio(
   subscriptionId?: string,
   uploadConsent = false,
   diarization = false,
+  sourceMeetingId?: string,
 ): Promise<Meeting> {
   if (uploadConsent !== true) {
     throw new Error('Explicit consent is required before sending this audio to Azure Speech.');
@@ -345,6 +346,7 @@ export async function transcribeFastAudio(
     subscriptionId,
     uploadConsent,
     diarization,
+    sourceMeetingId,
   });
 }
 

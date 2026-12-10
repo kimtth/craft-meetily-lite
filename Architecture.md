@@ -269,8 +269,26 @@ files are not imported into the saved-video catalog.
 Meeting recordings are first finalized as WAV files and then encoded to MP3. If
 encoding fails or the app closes before the conversion completes, the WAV stays
 associated with the meeting. At the next app startup, Meetly retries conversion
-for persisted non-file-transcription WAV recordings. It updates the meeting to
-the MP3 path and deletes the WAV only after the updated store is written.
+for persisted non-file-transcription WAV recordings. It updates every meeting
+that plays that WAV to the MP3 path and deletes the WAV only after the updated
+store is written.
+
+At startup, before any command can run, WAV files in the recordings folder that
+no meeting or video references are deleted. These are leftovers from failed
+appends or interrupted imports; the recording error message tells the user to
+copy an unlinked append WAV elsewhere if they want to keep it.
+
+## Meeting Audio Ownership
+
+Retranscribing a saved meeting creates a new meeting that plays the source
+meeting's recording instead of copying it, recorded as `audioSourceMeetingId`.
+Deleting the retranscription keeps the shared file. Deleting the source meeting
+deletes the shared file, and its retranscriptions remain as transcript-only
+meetings. Files chosen for batch transcription are still copied, because the
+original file is outside Meetly's control.
+
+When a meeting's audio file is missing, refreshing the list keeps the meeting
+and transcript and marks it as having no audio.
 
 ## Native Runtime Flow
 

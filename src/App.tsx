@@ -990,6 +990,7 @@ export default function App() {
         subscriptionForAzureCli(),
         true,
         fastDiarization,
+        retranscribeSourceId ?? undefined,
       );
       setMeetings((current) => upsertMeeting(current, meeting));
       setActiveMeetingId(meeting.id);
@@ -1502,12 +1503,14 @@ export default function App() {
 
   const handleDeleteMeeting = async (meetingId: string) => {
     await deleteNativeMeeting(meetingId);
-    setMeetings((current) => current.filter((meeting) => meeting.id !== meetingId));
-    if (playingMeetingId === meetingId) {
+    // Deleting a source meeting also detaches audio from its retranscriptions.
+    const remaining = await fetchMeetings().catch(() => meetings.filter((meeting) => meeting.id !== meetingId));
+    setMeetings(remaining);
+    const playing = remaining.find((meeting) => meeting.id === playingMeetingId);
+    if (playingMeetingId && (playingMeetingId === meetingId || !playing?.hasAudio)) {
       clearPlaybackState();
     }
     if (activeMeetingId === meetingId) {
-      const remaining = meetings.filter((meeting) => meeting.id !== meetingId);
       setActiveMeetingId(remaining[0]?.id ?? null);
     }
   };
@@ -1817,6 +1820,7 @@ export default function App() {
               <span>{meeting.title}</span>
               <small>
                 {new Date(meeting.createdAt).toLocaleDateString()} · {formatTimestamp(meeting.durationSeconds)}
+                {!meeting.hasAudio && !(status !== 'idle' && meeting.id === activeMeetingId) && ' · No audio'}
               </small>
             </button>
           ))}
@@ -1889,7 +1893,7 @@ export default function App() {
               Batch transcription uses Azure Speech; Foundry Local is available for live recordings.
             </div>
             <p className="batch-privacy">The selected audio is sent directly to Azure Speech. Azure Blob Storage is not used.</p>
-            {retranscribeSourceId && <p className="batch-notice">Retranscription creates a new meeting result. The original recording, transcript, language, and speaker names are left untouched.</p>}
+            {retranscribeSourceId && <p className="batch-notice">Retranscription creates a new meeting result. The original recording, transcript, language, and speaker names are left untouched. The new meeting plays the original recording without copying it; deleting the original meeting also deletes that audio.</p>}
             <button type="button" className="batch-file-button" onClick={handleSelectFastTranscriptionFile} disabled={fastTranscribing}>
               <FileAudio size={18} />
               {fastTranscriptionFile ? 'Choose another file' : 'Choose WAV, MP3, or MP4'}

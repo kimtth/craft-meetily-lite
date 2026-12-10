@@ -72,7 +72,7 @@ const suggestions = [
 // a conservative UI change detector, NOT a replacement for server prefix proof.
 export function captureAssistantContext(meeting: Meeting) {
   const { transcript, updatedAt: _updatedAt, durationSeconds: _duration,
-    hasAudio: _hasAudio, recordingPath: _path, ...metadata } = meeting;
+    hasAudio: _hasAudio, recordingPath: _path, audioSourceMeetingId: _audioSource, ...metadata } = meeting;
   const ids = new Set<string>();
   const valid = transcript.every(segment => {
     if (!segment.id || ids.has(segment.id) || !Number.isFinite(segment.offsetSeconds) || segment.offsetSeconds < 0) return false;

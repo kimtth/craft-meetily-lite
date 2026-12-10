@@ -21,7 +21,7 @@ enum FoundryChunkingMode {
 }
 
 pub(crate) fn recover_incomplete_audio_encodings(app: &AppHandle, state: &AppState) -> Result<()> {
-    let pending = state
+    let mut pending = state
         .store
         .lock()
         .map_err(|_| anyhow!("Store lock poisoned"))?
@@ -35,14 +35,16 @@ pub(crate) fn recover_incomplete_audio_encodings(app: &AppHandle, state: &AppSta
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
                 && path.is_file())
-            .then(|| (meeting.id.clone(), path))
+            .then_some(path)
         })
         .collect::<Vec<_>>();
+    pending.sort();
+    pending.dedup();
 
-    for (meeting_id, wav_path) in pending {
+    for wav_path in pending {
         let mp3_path = wav_path.with_extension("mp3");
         if let Err(error) = video::encode_mp3(app, &wav_path, &mp3_path) {
-            eprintln!("Could not recover audio encoding for {meeting_id}: {error}");
+            eprintln!("Could not recover audio encoding for {}: {error}", wav_path.display());
             continue;
         }
 
@@ -50,14 +52,17 @@ pub(crate) fn recover_incomplete_audio_encodings(app: &AppHandle, state: &AppSta
             .store
             .lock()
             .map_err(|_| anyhow!("Store lock poisoned"))?;
-        let Some(meeting) = store.meetings.iter_mut().find(|meeting| {
-            meeting.id == meeting_id
-                && meeting.recording_path.as_deref() == Some(wav_path.to_string_lossy().as_ref())
-        }) else {
+        let wav = wav_path.to_string_lossy();
+        // Retranscriptions share this recording; repoint them all together.
+        let mut repointed = false;
+        for meeting in store.meetings.iter_mut().filter(|meeting| meeting.recording_path.as_deref() == Some(wav.as_ref())) {
+            meeting.recording_path = Some(mp3_path.to_string_lossy().to_string());
+            meeting.updated_at = now_string();
+            repointed = true;
+        }
+        if !repointed {
             continue;
-        };
-        meeting.recording_path = Some(mp3_path.to_string_lossy().to_string());
-        meeting.updated_at = now_string();
+        }
         write_store(&state.data_dir, &store)?;
         drop(store);
         let _ = fs::remove_file(wav_path);
@@ -901,6 +906,7 @@ pub(crate) fn start_recording(
     let audio_stop_for_recording = audio_stop_tx.clone();
     let meeting_id_for_recording = meeting.id.clone();
     let path_for_recording = recording_path.clone();
+    let appending_for_recording = prior_recording_path.is_some();
     let (stop_tx, stop_rx) = mpsc::channel::<()>(1);
     let transcription_stop_for_recording = stop_tx.clone();
     let writer_thread = std::thread::Builder::new().name("meeting-persistence".into()).spawn(move || {
@@ -939,7 +945,10 @@ pub(crate) fn start_recording(
                 );
                 // Recovery publishes the accepted tail before transcription stops.
                 let _ = transcription_stop_for_recording.try_send(());
-                let message = format!("Recording stopped: {message} Partial WAV retained at {} (it may be incomplete if writing/finalization failed).", path_for_recording.display());
+                let mut message = format!("Recording stopped: {message} Partial WAV retained at {} (it may be incomplete if writing/finalization failed).", path_for_recording.display());
+                if appending_for_recording {
+                    message.push_str(" This appended WAV is not linked to the meeting and is deleted the next time Meetly starts; copy it elsewhere to keep it.");
+                }
                 let _ = recording_done_tx.send(Err(message.clone()));
                 let _ = app_for_recording.emit("recording-error", recording_error_payload(
                     &meeting_id_for_recording, &message, &path_for_recording,
@@ -1254,6 +1263,9 @@ pub(crate) async fn stop_recording(
         meeting.duration_seconds = base_offset_seconds + duration;
         meeting.has_audio = true;
         meeting.recording_path = Some(recording_path.to_string_lossy().to_string());
+        // An append writes a new merged file that this meeting owns, even if it
+        // previously shared a source meeting's recording.
+        meeting.audio_source_meeting_id = None;
         meeting.updated_at = now_string();
         meeting.clone()
     };

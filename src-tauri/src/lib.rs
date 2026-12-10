@@ -58,6 +58,10 @@ pub struct Meeting {
     pub language: String,
     #[serde(default = "default_transcription_engine")]
     pub transcription_engine: String,
+    /// Set when this meeting plays another meeting's recording instead of
+    /// owning a copy. The owner's deletion also deletes the shared audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_source_meeting_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +293,10 @@ pub fn run() {
         .setup(|app| {
             let state = AppState::new(app)
                 .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
+            // Before managing state, so no capture or import can race it.
+            if let Err(error) = commands::remove_unreferenced_recording_wavs(&state) {
+                eprintln!("Could not clean up unused recording WAVs: {error}");
+            }
             app.manage(state);
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {

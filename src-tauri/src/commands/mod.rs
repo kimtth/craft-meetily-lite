@@ -82,6 +82,152 @@ fn make_meeting(options: MeetingOptions) -> Meeting {
         capture_mode: options.capture_mode,
         language: options.language,
         transcription_engine: options.transcription_engine,
+        audio_source_meeting_id: None,
+    }
+}
+
+fn detach_audio(meeting: &mut Meeting) {
+    meeting.has_audio = false;
+    meeting.recording_path = None;
+    meeting.audio_source_meeting_id = None;
+}
+
+/// Keeps transcripts when their audio file disappeared; the meeting becomes
+/// transcript-only instead of being dropped.
+fn detach_missing_audio(meetings: &mut [Meeting]) {
+    for meeting in meetings {
+        if meeting.recording_path.as_deref().is_some_and(|path| !Path::new(path).exists()) {
+            detach_audio(meeting);
+        }
+    }
+}
+
+/// Removes a meeting and returns the audio files nobody else can play anymore.
+/// A retranscription shares its source's audio: deleting it keeps the file,
+/// while deleting the source also deletes the shared file and leaves the
+/// retranscriptions as transcript-only meetings.
+fn remove_meeting_with_owned_audio(meetings: &mut Vec<Meeting>, meeting_id: &str) -> (Vec<String>, Vec<PathBuf>) {
+    let Some(index) = meetings.iter().position(|meeting| meeting.id == meeting_id) else {
+        return (Vec::new(), Vec::new());
+    };
+    let removed = meetings.remove(index);
+    let mut affected = vec![removed.id.clone()];
+    let mut candidates = Vec::new();
+    match removed.audio_source_meeting_id.as_deref() {
+        Some(owner) if meetings.iter().any(|meeting| meeting.id == owner) => {}
+        _ => {
+            candidates.extend(removed.recording_path.clone());
+            for meeting in meetings.iter_mut() {
+                if meeting.audio_source_meeting_id.as_deref() == Some(removed.id.as_str()) {
+                    candidates.extend(meeting.recording_path.clone());
+                    affected.push(meeting.id.clone());
+                    detach_audio(meeting);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    // Never delete a file that an unrelated remaining meeting still plays.
+    candidates.retain(|path| !meetings.iter().any(|meeting| meeting.recording_path.as_deref() == Some(path.as_str())));
+    (affected, candidates.into_iter().map(PathBuf::from).collect())
+}
+
+/// WAV files in the recordings folder that no meeting or video references.
+/// They are leftovers from failed captures and appends.
+fn unreferenced_recording_wavs(recordings_dir: &Path, store: &Store) -> Vec<PathBuf> {
+    let canonical = |path: &Path| fs::canonicalize(path).ok();
+    let referenced: Vec<PathBuf> = store.meetings.iter()
+        .filter_map(|meeting| meeting.recording_path.as_deref())
+        .chain(store.videos.iter().flat_map(|video| [Some(video.video_path.as_str()), video.audio_path.as_deref()]).flatten())
+        .filter_map(|path| canonical(Path::new(path)))
+        .collect();
+    let Ok(entries) = fs::read_dir(recordings_dir) else { return Vec::new() };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("wav")))
+        .filter(|path| canonical(path).is_some_and(|path| !referenced.contains(&path)))
+        .collect()
+}
+
+/// Startup only: runs before any command can start a capture or import.
+pub(crate) fn remove_unreferenced_recording_wavs(state: &AppState) -> Result<()> {
+    let store = state.store.lock().map_err(|_| anyhow!("Store lock poisoned"))?;
+    for path in unreferenced_recording_wavs(&state.data_dir.join("recordings"), &store) {
+        if let Err(error) = fs::remove_file(&path) {
+            eprintln!("Could not delete unused recording WAV {}: {error}", path.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod audio_ownership_tests {
+    use super::*;
+
+    fn meeting(id: &str, path: Option<&str>, source: Option<&str>) -> Meeting {
+        let mut meeting = make_meeting(MeetingOptions {
+            title: Some(id.into()), audio_device_id: None, audio_device_name: None,
+            system_audio_device_id: None, system_audio_device_name: None,
+            capture_mode: "microphone".into(), language: "en".into(), transcription_engine: "azure".into(),
+        });
+        meeting.id = id.into();
+        meeting.has_audio = path.is_some();
+        meeting.recording_path = path.map(Into::into);
+        meeting.audio_source_meeting_id = source.map(Into::into);
+        meeting
+    }
+
+    #[test]
+    fn deleting_a_retranscription_keeps_the_shared_source_audio() {
+        let mut meetings = vec![meeting("a", Some("a.mp3"), None), meeting("b", Some("a.mp3"), Some("a"))];
+        let (affected, files) = remove_meeting_with_owned_audio(&mut meetings, "b");
+        assert_eq!(affected, ["b"]);
+        assert!(files.is_empty());
+        assert!(meetings[0].has_audio);
+    }
+
+    #[test]
+    fn deleting_the_source_deletes_shared_audio_and_keeps_retranscripts() {
+        let mut meetings = vec![
+            meeting("a", Some("merged.mp3"), None),
+            meeting("b", Some("old.mp3"), Some("a")),
+            meeting("c", Some("merged.mp3"), Some("a")),
+            meeting("other", Some("other.mp3"), None),
+        ];
+        let (affected, files) = remove_meeting_with_owned_audio(&mut meetings, "a");
+        assert_eq!(affected, ["a", "b", "c"]);
+        assert_eq!(files, [PathBuf::from("merged.mp3"), PathBuf::from("old.mp3")]);
+        assert_eq!(meetings.len(), 3);
+        assert!(meetings[..2].iter().all(|m| !m.has_audio && m.recording_path.is_none() && m.audio_source_meeting_id.is_none()));
+        assert!(meetings[2].has_audio);
+    }
+
+    #[test]
+    fn orphaned_retranscription_deletes_its_unreferenced_audio() {
+        let mut meetings = vec![meeting("b", Some("a.mp3"), Some("deleted"))];
+        assert_eq!(remove_meeting_with_owned_audio(&mut meetings, "b").1, [PathBuf::from("a.mp3")]);
+    }
+
+    #[test]
+    fn missing_audio_keeps_the_transcript_meeting() {
+        let mut meetings = vec![meeting("a", Some("definitely-missing-synthetic.wav"), Some("x")), meeting("b", None, None)];
+        detach_missing_audio(&mut meetings);
+        assert_eq!(meetings.len(), 2);
+        assert!(!meetings[0].has_audio && meetings[0].recording_path.is_none() && meetings[0].audio_source_meeting_id.is_none());
+    }
+
+    #[test]
+    fn only_unreferenced_wavs_are_cleanup_candidates() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["linked.wav", "orphan.WAV", "kept.mp3", "video.mp4"] {
+            fs::write(directory.path().join(name), b"x").unwrap();
+        }
+        let mut store = Store::default();
+        store.meetings.push(meeting("a", Some(directory.path().join("linked.wav").to_str().unwrap()), None));
+        assert_eq!(unreferenced_recording_wavs(directory.path(), &store), [directory.path().join("orphan.WAV")]);
     }
 }
 
@@ -375,17 +521,12 @@ pub(crate) fn get_meetings(state: tauri::State<'_, AppState>) -> Result<Vec<Meet
 #[tauri::command]
 pub(crate) fn refresh_meetings(state: tauri::State<'_, AppState>) -> Result<Vec<Meeting>, String> {
     let refreshed = read_store(&state.data_dir).map_err(|error| error.to_string())?;
-    let meetings: Vec<Meeting> = refreshed
+    let mut meetings: Vec<Meeting> = refreshed
         .meetings
         .into_iter()
         .map(normalized_meeting)
-        .filter(|meeting| match &meeting.recording_path {
-            // Drop meetings whose recorded audio file was deleted from disk.
-            Some(path) => Path::new(path).exists(),
-            // Keep transcript-only meetings that never had an audio file.
-            None => true,
-        })
         .collect();
+    detach_missing_audio(&mut meetings);
     let mut store = state
         .store
         .lock()
@@ -429,30 +570,23 @@ pub(crate) fn delete_meeting(
     // Keep the assistant lock through deletion: in-flight inference cannot
     // recreate private content after the meeting is removed.
     let _assistant_guard = crate::copilot::remove_for_meeting(&state.data_dir, &meeting_id)?;
-    let recording_path = {
+    let (affected, owned_audio) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| "Store lock poisoned".to_string())?;
-        let recording_path = store
-            .meetings
-            .iter()
-            .find(|item| item.id == meeting_id)
-            .and_then(|meeting| meeting.recording_path.clone());
-        store.meetings.retain(|meeting| meeting.id != meeting_id);
-        recording_path
+        remove_meeting_with_owned_audio(&mut store.meetings, &meeting_id)
     };
-    if let Some(path) = recording_path {
-        let _ = fs::remove_file(path);
-    }
     {
         let mut playback = state
             .playback
             .lock()
             .map_err(|_| "Playback lock poisoned".to_string())?;
+        // Release the file before deleting it; a retranscription playing the
+        // shared audio loses it too.
         if playback
             .as_ref()
-            .map(|session| session.meeting_id == meeting_id)
+            .map(|session| affected.contains(&session.meeting_id))
             .unwrap_or(false)
         {
             if let Some(session) = playback.take() {
@@ -460,7 +594,11 @@ pub(crate) fn delete_meeting(
             }
         }
     }
-    state.save_store().map_err(|error| error.to_string())
+    state.save_store().map_err(|error| error.to_string())?;
+    for path in owned_audio {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
 }
 
 #[tauri::command]
