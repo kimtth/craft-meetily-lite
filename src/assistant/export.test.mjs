@@ -14,7 +14,7 @@ const citations = compile(await readFile(new URL('./Citations.tsx', import.meta.
   .replaceAll("'react'", JSON.stringify(import.meta.resolve('react')));
 const exporter = compile(await readFile(new URL('./export.ts', import.meta.url), 'utf8'))
   .replaceAll("'./Citations'", JSON.stringify(moduleUrl(citations)));
-const { assistantChatMarkdown } = await import(moduleUrl(exporter));
+const { assistantChatMarkdown, messagePlainText } = await import(moduleUrl(exporter));
 
 const meeting = { id: 'meeting-a', title: '회의 / ミーティング', createdAt: '2026-12-08T11:00:00Z' };
 const sources = new Map([
@@ -27,6 +27,12 @@ const messages = [
     contextThroughSeconds: 3661, contextSegmentCount: 12 },
   { role: 'user', text: '다음은?', sourceIds: [] },
 ];
+
+test('copy includes only the selected answer with plain timestamps and original line breaks', () => {
+  const answer = { ...messages[1], text: `*회의*\n${messages[1].text}` };
+  assert.equal(messagePlainText(answer, sources, false), '*회의*\n결정 [01:05, 1:01:01]');
+  assert.doesNotMatch(messagePlainText(answer, sources, true), /01:05|cite:v1/);
+});
 
 test('Markdown exports every saved turn, Unicode and readable field-local citations without changing data', () => {
   const before = JSON.stringify(messages);

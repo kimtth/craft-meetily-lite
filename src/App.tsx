@@ -26,6 +26,7 @@ import {
   checkAzureCliSignIn,
   downloadFoundryLocalModel,
   fetchMeetings,
+  getRetranscriptionPath,
   refreshMeetings,
   deleteNativeMeeting,
   deleteNativeVideo,
@@ -1290,18 +1291,31 @@ export default function App() {
     setShowRecordingList(false);
   };
 
-  const handleRetranscribeMeeting = (meeting: Meeting) => {
+  const handleRetranscribeMeeting = async (meeting: Meeting) => {
     if (!meeting.recordingPath || status !== 'idle' || recordingOperationsRef.current || fastTranscribingRef.current) return;
     revokeFastConsent();
+    let path: string;
+    try {
+      path = await getRetranscriptionPath(meeting.id);
+    } catch (error) {
+      setError(getErrorMessage(error, 'Could not locate the saved audio.'));
+      return;
+    }
+    if (activeMeetingIdRef.current !== meeting.id || recordingOperationsRef.current ||
+        recordingMeetingIdRef.current || fastTranscribingRef.current) return;
+    if (path !== meeting.recordingPath) {
+      setMeetings((current) => current.map((item) =>
+        item.id === meeting.id ? { ...item, recordingPath: path } : item));
+    }
     setFastTranscriptionProgress(null);
     setRetranscribeSourceId(meeting.id);
     setFastLanguage(normalizeAzureLanguage(meeting.language));
     setFastTranscriptionFile({
-      path: meeting.recordingPath,
+      path,
       name: `${meeting.title} (retranscribed)`,
       sizeBytes: 0, // Backend probes and validates the actual saved file.
       durationSeconds: meeting.durationSeconds,
-      requiresMp3Extraction: /\.mp4$/i.test(meeting.recordingPath),
+      requiresMp3Extraction: /\.mp4$/i.test(path),
     });
     setShowBatchTranscription(true);
     setShowVideoWorkspace(false);

@@ -21,6 +21,18 @@ function markdownText(value: string): string {
     .join('  \n');
 }
 
+function referenceLabel(id: string, sources: CitationProps['sources'], stale: boolean) {
+  const segment = !stale ? citationSegment(id, sources) : null;
+  return segment ? citationTimestamp(segment.offsetSeconds) : 'Reference unavailable';
+}
+
+export function messagePlainText(message: ChatMessage, sources: CitationProps['sources'], stale: boolean): string {
+  return message.role === 'user' ? message.text : citationParts(message.text, message.sourceIds)
+    .map(part => part.kind === 'text' ? part.text
+      : part.kind === 'unresolved' ? '[Reference unavailable]'
+        : `[${sortedCitationIds(part.ids, sources).map(id => referenceLabel(id, sources, stale)).join(', ')}]`).join('');
+}
+
 export function assistantChatMarkdown(
   meeting: Pick<Meeting, 'title' | 'createdAt'>,
   messages: readonly ChatMessage[],
@@ -40,17 +52,9 @@ export function assistantChatMarkdown(
   if (stale) {
     lines.push('> The transcript has changed or its saved version cannot be verified. References are unavailable.', '');
   }
-  const reference = (id: string) => {
-    const segment = !stale ? citationSegment(id, sources) : null;
-    return segment ? citationTimestamp(segment.offsetSeconds) : 'Reference unavailable';
-  };
   for (const [index, message] of messages.entries()) {
     lines.push(`## ${index + 1}. ${message.role === 'user' ? 'You' : 'Assistant'}`, '');
-    const text = message.role === 'user' ? message.text : citationParts(message.text, message.sourceIds)
-      .map(part => part.kind === 'text' ? part.text
-        : part.kind === 'unresolved' ? '[Reference unavailable]'
-          : `[${sortedCitationIds(part.ids, sources).map(reference).join(', ')}]`).join('');
-    lines.push(markdownText(text), '');
+    lines.push(markdownText(messagePlainText(message, sources, stale)), '');
     if (message.role === 'assistant') {
       const { contextSegmentCount: count, contextThroughSeconds: through } = message;
       if (count != null && Number.isSafeInteger(count) && count >= 0
@@ -58,7 +62,7 @@ export function assistantChatMarkdown(
         lines.push(`Transcript through ${citationTimestamp(through)} (${count} segments).`, '');
       }
       if (message.sourceIds.length) {
-        const times = [...new Set(sortedCitationIds(message.sourceIds, sources).map(reference))];
+        const times = [...new Set(sortedCitationIds(message.sourceIds, sources).map(id => referenceLabel(id, sources, stale)))];
         lines.push(`Sources for this saved answer: ${times.join(', ')}.`, '');
       }
     }

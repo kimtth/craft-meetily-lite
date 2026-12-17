@@ -331,6 +331,7 @@ pub fn run() {
             copilot::set_action_item_done,
             speakers::rename_speaker,
             commands::get_meetings,
+            commands::get_retranscription_path,
             commands::refresh_meetings,
             commands::screen::get_videos,
             commands::screen::refresh_videos,
