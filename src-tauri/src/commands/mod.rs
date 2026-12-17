@@ -181,6 +181,16 @@ mod audio_ownership_tests {
     }
 
     #[test]
+    fn retranscription_uses_recovered_audio_and_rejects_detached_audio() {
+        let mut meetings = vec![meeting("a", Some("a.wav"), None)];
+        meetings[0].recording_path = Some("a.mp3".into());
+        assert_eq!(retranscription_path(&meetings, "a").unwrap(), "a.mp3");
+        detach_audio(&mut meetings[0]);
+        assert!(retranscription_path(&meetings, "a").is_err());
+        assert!(retranscription_path(&meetings, "deleted").is_err());
+    }
+
+    #[test]
     fn deleting_a_retranscription_keeps_the_shared_source_audio() {
         let mut meetings = vec![meeting("a", Some("a.mp3"), None), meeting("b", Some("a.mp3"), Some("a"))];
         let (affected, files) = remove_meeting_with_owned_audio(&mut meetings, "b");
@@ -507,6 +517,31 @@ pub(crate) fn append_segment_to_store(
         meeting.updated_at = now_string();
     }
     write_store(&state.data_dir, &store)
+}
+
+fn retranscription_path<'a>(meetings: &'a [Meeting], id: &str) -> Result<&'a str, String> {
+    let meeting = meetings.iter().find(|item| item.id == id)
+        .ok_or_else(|| "The meeting to retranscribe no longer exists.".to_string())?;
+    meeting.recording_path.as_deref().filter(|_| meeting.has_audio)
+        .ok_or_else(|| "This meeting no longer has saved audio.".to_string())
+}
+
+#[tauri::command]
+pub(crate) fn get_retranscription_path(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<String, String> {
+    let _guard = state.recording_lifecycle_lock.try_lock().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock =>
+            "Recording recovery or another recording operation is in progress. Try Retranscribe again shortly.",
+        std::sync::TryLockError::Poisoned(_) => "Recording lifecycle lock poisoned",
+    })?;
+    let store = state.store.lock().map_err(|_| "Store lock poisoned".to_string())?;
+    let path = retranscription_path(&store.meetings, &meeting_id)?;
+    if !std::path::Path::new(path).is_file() {
+        return Err("The saved audio file could not be found.".to_string());
+    }
+    Ok(path.to_string())
 }
 
 #[tauri::command]

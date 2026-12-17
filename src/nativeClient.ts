@@ -78,6 +78,11 @@ export type AzureCliStatus = {
   account?: string | null;
 };
 
+export async function getRetranscriptionPath(meetingId: string): Promise<string> {
+  if (!hasTauriRuntime()) return requireTauriRuntime('Retranscription');
+  return invoke<string>('get_retranscription_path', { meetingId });
+}
+
 export async function fetchMeetings(): Promise<Meeting[]> {
   if (!hasTauriRuntime()) {
     return readFallbackJson<Meeting[]>(FALLBACK_MEETINGS_KEY, []);

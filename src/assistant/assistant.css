@@ -195,8 +195,9 @@
 .meeting-assistant .ma-message { min-width: 0; padding: 12px; border: 1px solid var(--cp-border); border-radius: 0.625rem; background: var(--cp-surface); }
 .meeting-assistant .ma-message-user { margin-left: 24px; background: var(--cp-surface-soft); }
 .meeting-assistant .ma-message-assistant { margin-right: 8px; }
-.meeting-assistant .ma-message > strong { display: block; margin-bottom: 6px; font-size: 12px; }
-.meeting-assistant .ma-message-assistant > strong { color: var(--cp-text); }
+.meeting-assistant .ma-message-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-size: 12px; }
+.meeting-assistant .ma-message-assistant strong { color: var(--cp-text); }
+.meeting-assistant .ma-copy { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 4px 8px; font-size: 12px; }
 .meeting-assistant .ma-message > :last-child { margin-bottom: 0; }
 .meeting-assistant .ma-coverage { color: var(--cp-text-soft); font-size: 11px; margin: 8px 0; }
 .meeting-assistant .ma-pending { border-style: dashed; }

@@ -1,11 +1,35 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { ChevronDown, Send, Sparkles, X } from 'lucide-react';
+import { ChevronDown, Copy, Send, Sparkles, X } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { Meeting, TranscriptSegment } from '../types';
 import { CitationSources, CitationText } from './Citations';
-import { assistantChatMarkdown } from './export';
+import { assistantChatMarkdown, messagePlainText } from './export';
 import './assistant.css';
+
+function CopyAnswer({ getText }: { getText: () => string }) {
+  const [label, setLabel] = useState('Copy');
+  useEffect(() => {
+    if (label === 'Copy' || label === 'Copying...') return;
+    const timer = window.setTimeout(() => setLabel('Copy'), 2500);
+    return () => window.clearTimeout(timer);
+  }, [label]);
+
+  async function copy() {
+    const text = getText();
+    setLabel('Copying...');
+    try {
+      await navigator.clipboard.writeText(text);
+      setLabel('Copied');
+    } catch {
+      setLabel('Copy failed');
+    }
+  }
+
+  return <button type="button" className="ma-copy" onClick={copy} disabled={label === 'Copying...'}>
+    <Copy size={14} aria-hidden="true" /><span aria-live="polite">{label}</span>
+  </button>;
+}
 
 // IPC contracts from copilot/schema.rs. Keep these private to this component.
 type ContextCoverage = {
@@ -514,7 +538,11 @@ function MeetingAssistantSession({ meeting, onSeek, onClose, recording = false, 
           <p className="ma-muted">Choose a prompt below to edit before sending.</p>
         </div>}
         <ol className="ma-messages" aria-label="Meeting conversation">{data?.messages.map(message =>
-          <li key={message.id} className={`ma-message ma-message-${message.role}`}><strong>{message.role === 'user' ? 'You' : 'Assistant'}</strong>
+          <li key={message.id} className={`ma-message ma-message-${message.role}`}>
+            <div className="ma-message-heading">
+              <strong>{message.role === 'user' ? 'You' : 'Assistant'}</strong>
+              {message.role === 'assistant' && <CopyAnswer getText={() => messagePlainText(message, sources, !!stale)} />}
+            </div>
             <p className="ma-prose">{message.role === 'assistant'
               ? <CitationText {...citationProps(message.text, message.sourceIds)} /> : message.text}</p>
             {message.role === 'assistant' && <p className="ma-coverage" title="Maximum included segment start, not audio duration.">{assistantCoverageLabel(message)}</p>}
